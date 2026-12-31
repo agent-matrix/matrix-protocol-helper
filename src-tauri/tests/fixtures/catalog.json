@@ -1,0 +1,18 @@
+{
+  "items": [
+    {
+      "id": "mcp_server:hello-mcp@0.1.0",
+      "version": "0.1.0",
+      "evidence": {
+        "status": "untested",
+        "release": {
+          "publisher": "io.github.ruslanmv",
+          "product_id": "hello-mcp",
+          "version": "0.1.0",
+          "transport": "stdio",
+          "artifact_digest": "sha256:504ce3489a042e17f1dc1b662b72c88a9dc18a1c7f5d63e170f59658eb355210"
+        }
+      }
+    }
+  ]
+}
