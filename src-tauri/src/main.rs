@@ -7,73 +7,12 @@
 mod cli;
 mod commands;
 mod pty;
+mod review;
 
-use serde::Serialize;
+use review::{parse_and_sanitize_link, Gate, Outcome};
 use tauri::{AppHandle, Emitter, Listener, Manager};
-use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
-use url::Url;
-
-/// A validated `matrix://install` request, forwarded to the frontend so the
-/// MatrixHub Client can show its in-app install-approval modal.
-#[derive(Clone, Serialize)]
-struct InstallRequest {
-    entity: String,
-    alias: Option<String>,
-    hub: Option<String>,
-}
-
-fn parse_and_sanitize_link(link: &str) -> Result<InstallRequest, String> {
-    let url = Url::parse(link).map_err(|_| "Invalid URL format".to_string())?;
-    if url.scheme() != "matrix" {
-        return Err("URL scheme must be 'matrix://'".to_string());
-    }
-    if url.host_str() != Some("install") {
-        return Err("Only 'matrix://install' action is supported".to_string());
-    }
-    // The entity id. matrixhub.io emits both `entity=` (InstallWithCli) and
-    // `id=` (ResultCard / InstallCTA) — accept either so every Install button
-    // on the marketplace works. `entity` wins if both are present.
-    let entity = url
-        .query_pairs()
-        .find(|(k, _)| k == "entity")
-        .or_else(|| url.query_pairs().find(|(k, _)| k == "id"))
-        .map(|(_, v)| v.to_string())
-        .ok_or_else(|| "Required parameter 'entity' (or 'id') is missing".to_string())?;
-    // Alias is OPTIONAL: matrixhub.io's InstallCTA omits it, and matrix-cli
-    // auto-suggests a friendly alias when none is passed. When present we still
-    // validate it strictly.
-    let alias = url
-        .query_pairs()
-        .find(|(k, _)| k == "alias")
-        .map(|(_, v)| v.to_string())
-        .filter(|a| !a.is_empty());
-    let hub = url
-        .query_pairs()
-        .find(|(k, _)| k == "hub")
-        .map(|(_, v)| v.to_string());
-    if entity.is_empty() || entity.len() > 256 {
-        return Err("Parameter 'entity' is invalid".to_string());
-    }
-    if let Some(a) = &alias {
-        if a.len() > 64 {
-            return Err("Parameter 'alias' is invalid".to_string());
-        }
-        if !a
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-        {
-            return Err(
-                "Alias contains invalid characters. Use only A-Z, a-z, 0-9, -, _".to_string(),
-            );
-        }
-    }
-    if let Some(h) = &hub {
-        if !h.starts_with("http://") && !h.starts_with("https://") {
-            return Err("Hub must be a valid http or https URL".to_string());
-        }
-    }
-    Ok(InstallRequest { entity, alias, hub })
-}
+use tauri_plugin_deep_link::DeepLinkExt;
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
 /// Brings the main client window to the foreground.
 fn focus_main(app: &AppHandle) {
@@ -84,15 +23,44 @@ fn focus_main(app: &AppHandle) {
     }
 }
 
-/// Handles a `matrix://` deep link: validate, focus the client, and hand the
-/// request to the frontend, which renders the install-approval modal and runs
-/// the install through the `install_component` command.
+fn review_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("MATRIX_INSTALL_REVIEW_DIR").map(Into::into)
+}
+
 fn handle_link_request(app: &AppHandle, link: &str) {
     match parse_and_sanitize_link(link) {
         Ok(req) => {
             focus_main(app);
-            // The frontend listens for this on startup.
-            let _ = app.emit("install-request", req);
+            let Some(dir) = review_dir() else {
+                // Preserve the earlier in-app manual approval path outside the pilot.
+                let _ = app.emit("install-request", req);
+                return;
+            };
+            let app = app.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                let result = app.state::<Gate>().run(
+                    req,
+                    &dir,
+                    cli::venv_matrix,
+                    |text| {
+                        app.dialog()
+                            .message(text)
+                            .title("Review disposable install")
+                            .buttons(MessageDialogButtons::OkCancel)
+                            .blocking_show()
+                    },
+                    |path| cli::command(path),
+                );
+                let text = match result {
+                    Ok(Outcome::Busy | Outcome::Cancelled) => return,
+                    Ok(Outcome::Installed) => "Installed and removed the reviewed hello fixture.",
+                    Err(message) => message,
+                };
+                app.dialog()
+                    .message(text)
+                    .title("MatrixHub Client")
+                    .show(|_| {});
+            });
         }
         Err(msg) => {
             app.dialog()
@@ -109,79 +77,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn accepts_entity_param() {
-        let r = parse_and_sanitize_link(
-            "matrix://install?entity=mcp.io-github-x.stdio.abc@1.0.1&alias=watsonx",
-        )
-        .unwrap();
-        assert_eq!(r.entity, "mcp.io-github-x.stdio.abc@1.0.1");
-        assert_eq!(r.alias.as_deref(), Some("watsonx"));
-        assert!(r.hub.is_none());
-    }
-
-    #[test]
-    fn accepts_id_param_from_matrixhub_resultcard() {
-        // matrixhub.io ResultCard / InstallCTA emit `id=` instead of `entity=`.
-        let r = parse_and_sanitize_link("matrix://install?id=tool.io-github-x.abc@1.0.1&alias=my-tool")
-            .unwrap();
-        assert_eq!(r.entity, "tool.io-github-x.abc@1.0.1");
-        assert_eq!(r.alias.as_deref(), Some("my-tool"));
-    }
-
-    #[test]
-    fn entity_wins_when_both_present() {
-        let r = parse_and_sanitize_link("matrix://install?entity=AAA&id=BBB&alias=a").unwrap();
-        assert_eq!(r.entity, "AAA");
-    }
-
-    #[test]
-    fn alias_is_optional() {
-        // matrixhub.io InstallCTA omits alias entirely.
-        let r = parse_and_sanitize_link("matrix://install?id=tool:x@1.0.0").unwrap();
-        assert_eq!(r.entity, "tool:x@1.0.0");
-        assert!(r.alias.is_none());
-        // An explicitly empty alias is also treated as absent.
-        let r2 = parse_and_sanitize_link("matrix://install?id=tool:x@1.0.0&alias=").unwrap();
-        assert!(r2.alias.is_none());
-    }
-
-    #[test]
-    fn rejects_wrong_scheme_and_host() {
-        assert!(parse_and_sanitize_link("https://install?id=x").is_err());
-        assert!(parse_and_sanitize_link("matrix://run?id=x").is_err());
-    }
-
-    #[test]
-    fn rejects_missing_entity_and_id() {
-        assert!(parse_and_sanitize_link("matrix://install?alias=a").is_err());
-    }
-
-    #[test]
-    fn rejects_alias_injection_and_overlong() {
-        // Shell metacharacters / spaces are rejected (defense in depth — the
-        // alias is also never passed through a shell).
-        assert!(parse_and_sanitize_link("matrix://install?id=x&alias=a;rm%20-rf%20/").is_err());
-        assert!(parse_and_sanitize_link("matrix://install?id=x&alias=a%20b").is_err());
-        let long = "a".repeat(65);
-        assert!(parse_and_sanitize_link(&format!("matrix://install?id=x&alias={long}")).is_err());
-    }
-
-    #[test]
-    fn validates_hub_override() {
-        let ok =
-            parse_and_sanitize_link("matrix://install?id=x&alias=a&hub=https://api.matrixhub.io")
-                .unwrap();
-        assert_eq!(ok.hub.as_deref(), Some("https://api.matrixhub.io"));
-        assert!(parse_and_sanitize_link("matrix://install?id=x&alias=a&hub=ftp://evil").is_err());
-    }
-
-    #[test]
-    fn rejects_overlong_entity() {
-        let long = "a".repeat(257);
-        assert!(parse_and_sanitize_link(&format!("matrix://install?id={long}&alias=a")).is_err());
-    }
-
-    #[test]
     fn split_args_handles_quotes() {
         assert_eq!(cli::split_args("matrix search github"), vec!["matrix", "search", "github"]);
         assert_eq!(
@@ -193,6 +88,7 @@ mod tests {
 
 fn main() {
     tauri::Builder::default()
+        .manage(Gate::default())
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -243,7 +139,22 @@ fn main() {
 
             let handle = app.handle().clone();
 
-            // matrix:// deep links arrive as new-instance events.
+            // Tauri 2 delivers cold starts and subsequent activations separately.
+            if review_dir().is_some() {
+                let active = handle.clone();
+                app.deep_link().on_open_url(move |event| {
+                    for url in event.urls() {
+                        handle_link_request(&active, url.as_str());
+                    }
+                });
+                if let Ok(Some(urls)) = app.deep_link().get_current() {
+                    for url in urls {
+                        handle_link_request(&handle, url.as_str());
+                    }
+                }
+            }
+
+            // Keep the older serialized new-instance event working.
             app.listen("deep-link://new-instance", move |event| {
                 let link_str = event.payload();
                 if let Ok(link) = serde_json::from_str::<String>(link_str) {
