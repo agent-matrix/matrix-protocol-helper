@@ -213,3 +213,26 @@ fn rejects_overlong_entity() {
     let long = "a".repeat(257);
     assert!(parse_and_sanitize_link(&format!("matrix://install?id={long}&alias=a")).is_err());
 }
+
+#[test]
+fn lock_is_free_again_while_other_processes_start() {
+    let dir = fixture("spawning");
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = Command::new(std::env::current_exe().unwrap()).arg("--list")
+                        .stdout(Stdio::null()).stderr(Stdio::null()).status();
+                }
+            });
+        }
+        let gate = Gate::default();
+        let results: Vec<_> = (0..300)
+            .map(|_| gate.run(request(), &dir, || std::env::current_exe().ok(), |_| false, |_| panic!("cancelled")))
+            .collect();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(results.iter().all(|r| *r == Ok(Outcome::Cancelled)), "the lock outlived its owner");
+    });
+    fs::remove_dir_all(dir).unwrap();
+}
