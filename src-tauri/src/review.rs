@@ -193,7 +193,11 @@ impl Gate {
             Err(std::fs::TryLockError::WouldBlock) => return Ok(Outcome::Busy),
             Err(_) => return Err("Cannot lock the local review directory."),
         }
-        self.review(|| resolve(&req, dir, program()), |p| confirm(&p.message()), |p| p.install(command))
+        let outcome =
+            self.review(|| resolve(&req, dir, program()), |p| confirm(&p.message()), |p| p.install(command));
+        // Closing the file is not enough: a process started at this moment can briefly hold a copy of it.
+        let _ = lock.unlock();
+        outcome
     }
 }
 
